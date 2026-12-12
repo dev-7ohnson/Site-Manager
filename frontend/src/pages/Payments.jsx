@@ -102,47 +102,61 @@ export default function Payments() {
     loadPayments();
   }, [loadPayments]);
 
-  const handleMpesaPayment = async (payroll) => {
-    const confirmed = window.confirm(
-      `Initiate M-Pesa payment of ${formatMoney(
-        payroll.available_to_pay,
-        payroll.currency
-      )} to ${payroll.employee_name} (${payroll.employee_phone})?`
+
+const handleMpesaPayment = async (payroll) => {
+  let testPhone = "";
+
+  if (import.meta.env.DEV) {
+    testPhone = window.prompt(
+      "Sandbox testing only: Enter the Daraja test recipient number. Leave blank to use the employee's registered number."
     );
 
-    if (!confirmed) return;
+    if (testPhone === null) return;
+    testPhone = testPhone.trim();
+  }
 
-    try {
-      setPayingId(payroll.payroll_record_id);
-      setError("");
-      setMessage("");
+  const recipient = testPhone || payroll.employee_phone;
 
-      const response = await api.post(
-        `/payments/${payroll.payroll_record_id}/pay-mpesa/`
-      );
+  const confirmed = window.confirm(
+    `Initiate M-Pesa payment of ${formatMoney(
+      payroll.available_to_pay,
+      payroll.currency
+    )} to ${payroll.employee_name} (${recipient})?`
+  );
 
-      setMessage(
-        response.data?.message ||
-        "M-Pesa payment request submitted. Awaiting Safaricom confirmation."
-      );
+  if (!confirmed) return;
 
-      await loadPayments(false);
-    } catch (err) {
-      console.error("M-Pesa payment failed:", err);
+  try {
+    setPayingId(payroll.payroll_record_id);
+    setError("");
+    setMessage("");
 
-      setError(
-        err.response?.data?.error ||
-        err.response?.data?.detail ||
-        "Unable to initiate the M-Pesa payment."
-      );
+    const response = await api.post(
+      `/payments/${payroll.payroll_record_id}/pay-mpesa/`,
+      testPhone ? { test_phone: testPhone } : {}
+    );
 
-      // Refresh because a request may have reached Daraja
-      // even if the browser did not receive a successful response.
-      await loadPayments(false);
-    } finally {
-      setPayingId(null);
-    }
-  };
+    setMessage(
+      response.data?.message ||
+      "M-Pesa payment request submitted. Awaiting Safaricom confirmation."
+    );
+
+    await loadPayments(false);
+  } catch (err) {
+    console.error("M-Pesa payment failed:", err);
+
+    setError(
+      err.response?.data?.error ||
+      err.response?.data?.detail ||
+      "Unable to initiate the M-Pesa payment."
+    );
+
+    await loadPayments(false);
+  } finally {
+    setPayingId(null);
+  }
+};
+
 
   const totalNetPay = payrolls.reduce(
     (total, item) => total + Number(item.net_pay || 0),

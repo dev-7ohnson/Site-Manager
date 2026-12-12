@@ -14,6 +14,7 @@ import {
   FaChartBar,
   FaStar,
   FaTimes,
+  FaUserCheck,
 } from "react-icons/fa";
 
 const navigation = [
@@ -29,6 +30,11 @@ const navigation = [
   { title: "Payments", path: "/payments", icon: FaCreditCard },
   { title: "Reports", path: "/reports", icon: FaChartBar },
   { title: "Performance", path: "/performance", icon: FaStar },
+  {
+    title: "Pending Registrations",
+    path: "/pending-registrations",
+    icon: FaUserCheck
+  }
 ];
 
 export default function Sidebar({ open, onClose }) {

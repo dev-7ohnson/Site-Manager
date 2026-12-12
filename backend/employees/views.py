@@ -1,6 +1,8 @@
 
 from rest_framework import generics, permissions
 from rest_framework.exceptions import PermissionDenied
+from django.db import transaction
+from rest_framework.exceptions import ValidationError
 
 from .models import (
     JobCategory,
@@ -15,6 +17,7 @@ from .serializers import (
 )
 
 from companies.models import CompanyMember
+
 
 
 MANAGEMENT_ROLES = ['OWNER', 'EMPLOYER', 'MANAGER']
@@ -188,97 +191,186 @@ class EmployeeDetailView(
 
 # EMPLOYEE SITE ASSIGNMENT VIEWS
 
+    # EMPLOYEE SITE ASSIGNMENT VIEWS
+
+    MAX_ACTIVE_SITES_PER_EMPLOYEE = 3
+
 class EmployeeSiteAssignmentListCreateView(
-    generics.ListCreateAPIView
-):
+        generics.ListCreateAPIView
+    ):
+        serializer_class = EmployeeSiteAssignmentSerializer
+        permission_classes = [permissions.IsAuthenticated]
 
-    serializer_class = EmployeeSiteAssignmentSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        queryset = EmployeeSiteAssignment.objects.filter(
-            employee__company__companymember__user=self.request.user
-        ).distinct().select_related(
-            'employee',
-            'site',
-            'site__project'
-        )
-
-        employee_id = self.request.query_params.get('employee')
-        site_id = self.request.query_params.get('site')
-        active = self.request.query_params.get('active')
-
-        if employee_id:
-            queryset = queryset.filter(employee_id=employee_id)
-
-        if site_id:
-            queryset = queryset.filter(site_id=site_id)
-
-        if active is not None:
-            queryset = queryset.filter(
-                is_active=active.lower() == 'true'
+        def get_queryset(self):
+            queryset = EmployeeSiteAssignment.objects.filter(
+                employee__company__companymember__user=self.request.user
+            ).distinct().select_related(
+                'employee',
+                'site',
+                'site__project'
             )
 
-        return queryset
+            employee_id = self.request.query_params.get('employee')
+            site_id = self.request.query_params.get('site')
+            active = self.request.query_params.get('active')
 
-    def perform_create(self, serializer):
-        employee = serializer.validated_data['employee']
-        site = serializer.validated_data['site']
+            if employee_id:
+                queryset = queryset.filter(employee_id=employee_id)
 
-        if employee.company_id != site.project.company_id:
-            raise PermissionDenied(
-                'The employee and site must belong to the same company.'
-            )
+            if site_id:
+                queryset = queryset.filter(site_id=site_id)
 
-        self.check_company_permission(
-            employee.company,
-            MANAGEMENT_ROLES
-        )
+            if active is not None:
+                queryset = queryset.filter(
+                    is_active=active.lower() == 'true'
+                )
 
-        serializer.save()
+            return queryset
 
-    def check_company_permission(self, company, roles):
-        if not user_has_company_role(
-            self.request.user, company, roles
-        ):
-            raise PermissionDenied(
-                'You are not authorized to manage site assignments.'
-            )
+        def perform_create(self, serializer):
+            employee = serializer.validated_data['employee']
+            site = serializer.validated_data['site']
 
+            with transaction.atomic():
+
+                # Lock the employee record to prevent simultaneous
+                # assignment requests from bypassing the limit.
+                locked_employee = Employee.objects.select_for_update().get(
+                    pk=employee.pk
+                )
+
+                if locked_employee.company_id != site.project.company_id:
+                    raise ValidationError({
+                        'site': (
+                            'The employee and site must belong '
+                            'to the same company.'
+                        )
+                    })
+
+                self.check_company_permission(
+                    locked_employee.company,
+                    MANAGEMENT_ROLES
+                )
+
+                is_active = serializer.validated_data.get(
+                    'is_active',
+                    True
+                )
+
+                if is_active:
+                    active_count = EmployeeSiteAssignment.objects.filter(
+                        employee=locked_employee,
+                        is_active=True
+                    ).count()
+
+                    if active_count >= MAX_ACTIVE_SITES_PER_EMPLOYEE:
+                        raise ValidationError({
+                            'employee': (
+                                'This employee already has three active '
+                                'site assignments. Deactivate an existing '
+                                'assignment before assigning another site.'
+                            )
+                        })
+
+                serializer.save()
+
+        def check_company_permission(self, company, roles):
+            if not user_has_company_role(
+                    self.request.user,
+                    company,
+                    roles
+            ):
+                raise PermissionDenied(
+                    'You are not authorized to manage site assignments.'
+                )
 
 class EmployeeSiteAssignmentDetailView(
-    CompanyAccessMixin,
-    generics.RetrieveUpdateDestroyAPIView
-):
+        CompanyAccessMixin,
+        generics.RetrieveUpdateDestroyAPIView
+    ):
+        serializer_class = EmployeeSiteAssignmentSerializer
+        permission_classes = [permissions.IsAuthenticated]
 
-    serializer_class = EmployeeSiteAssignmentSerializer
-    permission_classes = [permissions.IsAuthenticated]
+        def get_queryset(self):
+            return EmployeeSiteAssignment.objects.filter(
+                employee__company__companymember__user=self.request.user
+            ).distinct().select_related(
+                'employee',
+                'site',
+                'site__project'
+            )
 
-    def get_queryset(self):
-        return EmployeeSiteAssignment.objects.filter(
-            employee__company__companymember__user=self.request.user
-        ).distinct().select_related(
-            'employee',
-            'site',
-            'site__project'
-        )
+        def update(self, request, *args, **kwargs):
+            assignment = self.get_object()
 
-    def update(self, request, *args, **kwargs):
-        assignment = self.get_object()
+            self.check_company_permission(
+                assignment.employee.company,
+                MANAGEMENT_ROLES
+            )
 
-        self.check_company_permission(
-            assignment.employee.company,
-            MANAGEMENT_ROLES
-        )
+            # An assignment belongs to one employee. Do not allow
+            # changing its employee through an update request.
+            requested_employee = request.data.get('employee')
 
-        return super().update(request, *args, **kwargs)
+            if (
+                    requested_employee is not None
+                    and str(requested_employee) != str(assignment.employee_id)
+            ):
+                raise ValidationError({
+                    'employee': (
+                        'You cannot change the employee on an existing '
+                        'site assignment. Create a new assignment instead.'
+                    )
+                })
 
-    def destroy(self, request, *args, **kwargs):
-        assignment = self.get_object()
+            with transaction.atomic():
+                # Use the same employee lock as assignment creation.
+                # This serializes activation and creation operations.
+                Employee.objects.select_for_update().get(
+                    pk=assignment.employee_id
+                )
 
-        self.check_company_permission(
-            assignment.employee.company,
-            DELETE_ROLES
-        )
+                return super().update(
+                    request,
+                    *args,
+                    **kwargs
+                )
 
-        return super().destroy(request, *args, **kwargs)
+        def perform_update(self, serializer):
+            assignment = serializer.instance
+            employee = assignment.employee
+
+            is_active = serializer.validated_data.get(
+                'is_active',
+                assignment.is_active
+            )
+
+            if is_active:
+                active_count = EmployeeSiteAssignment.objects.filter(
+                    employee=employee,
+                    is_active=True
+                ).exclude(
+                    pk=assignment.pk
+                ).count()
+
+                if active_count >= MAX_ACTIVE_SITES_PER_EMPLOYEE:
+                    raise ValidationError({
+                        'is_active': (
+                            'This employee already has three active '
+                            'site assignments. Deactivate another site '
+                            'before activating this assignment.'
+                        )
+                    })
+
+            serializer.save()
+
+        def destroy(self, request, *args, **kwargs):
+            assignment = self.get_object()
+
+            self.check_company_permission(
+                assignment.employee.company,
+                DELETE_ROLES
+            )
+
+            return super().destroy(request, *args, **kwargs)
+

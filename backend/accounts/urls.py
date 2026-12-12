@@ -6,6 +6,7 @@ from .views import (
     UserProfileView,
     LogoutView,
     PasswordChangeView,
+    CurrentUserView,
 )
 
 urlpatterns = [
@@ -17,4 +18,5 @@ urlpatterns = [
         PasswordChangeView.as_view(),
         name='password-change'
     ),
+    path('me/', CurrentUserView.as_view(), name='current-user'),
 ]

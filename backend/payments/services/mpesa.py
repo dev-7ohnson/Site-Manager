@@ -7,6 +7,9 @@ from requests.auth import HTTPBasicAuth
 class MpesaError(Exception):
     """Raised when a Daraja request fails."""
 
+class MpesaRejectedError(MpesaError):
+    """Raised when Daraja explicitly rejects a B2C request."""
+
 
 def get_base_url():
     if settings.MPESA_ENV == "sandbox":
@@ -164,6 +167,6 @@ def submit_b2c_payment(
             "Daraja rejected the payment request.",
         )
 
-        raise MpesaError(description)
+        raise MpesaRejectedError(description)
 
     return data

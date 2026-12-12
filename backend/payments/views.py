@@ -10,7 +10,11 @@ from django.conf import settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
-from payments.services.mpesa import submit_b2c_payment, MpesaError
+from payments.services.mpesa import (
+    submit_b2c_payment,
+    MpesaError,
+    MpesaRejectedError,
+)
 from decimal import Decimal
 
 from django.db import transaction
@@ -390,7 +394,22 @@ class InitiateMpesaPayoutView(APIView):
                 )
 
             # Normalize common Kenyan mobile number formats.
-            raw_phone = (payroll.employee.phone or "").strip()
+
+            # Select recipient phone number.
+            # Sandbox may use a test recipient supplied in the request.
+            test_phone = request.data.get("test_phone")
+
+            if test_phone:
+                if settings.MPESA_ENV != "sandbox":
+                    return Response(
+                        {"error": "Test recipient override is only allowed in sandbox."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                raw_phone = str(test_phone).strip()
+            else:
+                raw_phone = (payroll.employee.phone or "").strip()
+
+            # Normalize common Kenyan mobile number formats.
             digits = re.sub(r"[\s\-()+]", "", raw_phone)
 
             if digits.startswith("0") and len(digits) == 10:
@@ -401,7 +420,7 @@ class InitiateMpesaPayoutView(APIView):
                 return Response(
                     {
                         "error": (
-                            "The employee phone number is invalid. "
+                            "The recipient phone number is invalid. "
                             "Use a Kenyan mobile number such as 0712345678 "
                             "or 254712345678."
                         )
@@ -411,7 +430,7 @@ class InitiateMpesaPayoutView(APIView):
 
             if not re.fullmatch(r"254[17]\d{8}", phone):
                 return Response(
-                    {"error": "The employee phone number is not a valid Kenyan mobile number."},
+                    {"error": "The recipient phone number is not a valid Kenyan mobile number."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -459,6 +478,7 @@ class InitiateMpesaPayoutView(APIView):
                 "OriginatorConversationID", originator_id
             )
             payment.failure_reason = ""
+
             payment.save(
                 update_fields=[
                     "conversation_id",
@@ -496,20 +516,89 @@ class InitiateMpesaPayoutView(APIView):
                 status=status.HTTP_202_ACCEPTED,
             )
 
-        except MpesaError as exc:
-            # Do not release this amount for another payout automatically.
-            # A network failure may occur after Safaricom received the request.
-            payment.failure_reason = (
-                "Submission outcome requires reconciliation: " + str(exc)
-            )
-            payment.save(update_fields=["failure_reason"])
+        except MpesaRejectedError as exc:
 
-            PaymentTransactionEvent.objects.create(
-                payment=payment,
-                event_type="REQUEST",
-                result_description=str(exc),
-                payload={"submission_outcome": "uncertain"},
+            # Safaricom explicitly rejected the request.
+            with transaction.atomic():
+                locked_payment = EmployeePayment.objects.select_for_update().get(
+                    pk=payment.pk
+                )
+
+                if locked_payment.status == "PROCESSING":
+                    locked_payment.status = "FAILED"
+                    locked_payment.failure_reason = str(exc)
+                    locked_payment.completed_at = timezone.now()
+
+                    locked_payment.save(
+                        update_fields=[
+                            "status",
+                            "failure_reason",
+                            "completed_at",
+                        ]
+                    )
+
+                    # Recalculate payroll status using successful payments.
+                    payroll_record = locked_payment.payroll_record
+
+                    paid_total = payroll_record.payments.filter(
+                        status="SUCCESS"
+                    ).aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+
+                    if paid_total >= payroll_record.net_pay:
+                        payroll_record.status = "PAID"
+                    elif paid_total > 0:
+                        payroll_record.status = "PARTIALLY_PAID"
+                    else:
+                        payroll_record.status = "APPROVED"
+
+                    payroll_record.save(update_fields=["status"])
+
+                PaymentTransactionEvent.objects.create(
+                    payment=locked_payment,
+                    event_type="REQUEST",
+                    result_code="REJECTED",
+                    result_description=str(exc),
+                    payload={"submission_outcome": "explicitly_rejected"},
+                    is_processed=True,
+                    processed_at=timezone.now(),
+                )
+
+            return Response(
+                {
+                    "error": "Safaricom rejected the M-Pesa payout request.",
+                    "reason": str(exc),
+                    "payment_id": payment.id,
+                    "status": "FAILED",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
+
+        except MpesaError as exc:
+
+            # The outcome is uncertain.
+            # Never automatically retry a request that may have reached Safaricom.
+            with transaction.atomic():
+                locked_payment = EmployeePayment.objects.select_for_update().get(
+                    pk=payment.pk
+                )
+
+                if locked_payment.status == "PROCESSING":
+                    locked_payment.failure_reason = (
+                        "Submission outcome requires reconciliation: "
+                        + str(exc)
+                    )
+                    locked_payment.save(
+                        update_fields=["failure_reason"]
+                    )
+
+                PaymentTransactionEvent.objects.create(
+                    payment=locked_payment,
+                    event_type="REQUEST",
+                    result_description=str(exc),
+                    payload={"submission_outcome": "uncertain"},
+                    is_processed=True,
+                    processed_at=timezone.now(),
+                )
 
             return Response(
                 {
@@ -519,7 +608,7 @@ class InitiateMpesaPayoutView(APIView):
                         "Do not retry until its status has been checked."
                     ),
                     "payment_id": payment.id,
-                    "status": payment.status,
+                    "status": locked_payment.status,
                 },
                 status=status.HTTP_202_ACCEPTED,
             )

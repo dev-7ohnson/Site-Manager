@@ -104,6 +104,10 @@ export default function Employees() {
   const [editingAssignment, setEditingAssignment] = useState(null);
 
   const [selectedEmployee, setSelectedEmployee] = useState(null);
+  const [accountTarget, setAccountTarget] = useState(null);
+  const [accountUsername, setAccountUsername] = useState("");
+  const [creatingAccount, setCreatingAccount] = useState(false);
+  const [setupLink, setSetupLink] = useState("");
 
   const [employeeForm, setEmployeeForm] = useState(emptyEmployee);
   const [categoryForm, setCategoryForm] = useState(emptyCategory);
@@ -297,6 +301,50 @@ export default function Employees() {
     }
   }
 
+async function activateEmployeeLogin(employee) {
+  if (!employee.employee_number?.trim()) {
+    setError("This employee does not have an employee number.");
+    return;
+  }
+
+  if (!employee.phone?.trim()) {
+    setError("This employee does not have a registered phone number.");
+    return;
+  }
+
+  const confirmed = window.confirm(
+    `Activate login for ${employee.full_name}?\n\n` +
+    `Username: ${employee.employee_number}\n` +
+    `Temporary password: ${employee.phone}\n\n` +
+    `The employee will be able to sign in immediately.`
+  );
+
+  if (!confirmed) return;
+
+  setCreatingAccount(true);
+  setError("");
+  setSuccess("");
+  setSetupLink("");
+
+  try {
+    const response = await api.post(
+      `/employees/${employee.id}/activate-login/`
+    );
+
+    setSuccess(
+      `${response.data.message} Username: ${response.data.username}. ` +
+      `Initial password: the employee's registered phone number.`
+    );
+
+    setAccountTarget(null);
+    await loadAllData();
+  } catch (err) {
+    setError(getErrorMessage(err));
+  } finally {
+    setCreatingAccount(false);
+  }
+}
+
   function openNewCategory() {
     setEditingCategory(null);
     setCategoryForm(emptyCategory);
@@ -414,7 +462,7 @@ export default function Employees() {
         await api.post("/employees/assignments/", payload);
         setSuccess("Employee assigned to site successfully.");
       }
-
+success
       setShowAssignmentForm(false);
       setEditingAssignment(null);
       await loadAllData();
@@ -479,7 +527,7 @@ export default function Employees() {
       category.company_name?.toLowerCase().includes(term)
     );
   });
-
+selectedEmployee
   const filteredAssignments = assignments.filter((assignment) => {
     const term = search.toLowerCase();
 
@@ -538,13 +586,48 @@ export default function Employees() {
         </div>
       )}
 
-      {success && (
-        <div className="alert alert-success alert-dismissible">
-          {success}
-          <button className="btn-close" onClick={() => setSuccess("")} />
-        </div>
-      )}
+ {success && (
+  <div className="alert alert-success">
+    <div className="d-flex justify-content-between">
+      <strong>{success}</strong>
+      <button
+        className="btn-close"
+        onClick={() => setSuccess("")}
+      />
+    </div>
 
+    {setupLink && (
+      <div className="mt-3">
+        <label className="form-label fw-semibold">
+          Employee password-setup link
+        </label>
+
+        <div className="input-group">
+          <input
+            className="form-control"
+            value={setupLink}
+            readOnly
+          />
+
+          <button
+            type="button"
+            className="btn btn-outline-success"
+            onClick={() => {
+              navigator.clipboard.writeText(setupLink);
+              setSuccess("Setup link copied. Share it securely with the employee.");
+            }}
+          >
+            Copy link
+          </button>
+        </div>
+
+        <small className="text-muted">
+          This link contains a private activation token. Share it only with the intended employee.
+        </small>
+      </div>
+    )}
+  </div>
+)}
       <div className="card border-0 shadow-sm mb-4">
         <div className="card-body pb-0">
           <ul className="nav nav-tabs">
@@ -561,7 +644,6 @@ export default function Employees() {
                 Employees ({employees.length})
               </button>
             </li>
-
             <li className="nav-item">
               <button
                 className={`nav-link ${activeTab === "categories" ? "active" : ""}`}
@@ -980,22 +1062,34 @@ export default function Employees() {
                             <td>{employee.phone || "—"}</td>
                             <td>{statusBadge(employee.employment_status)}</td>
                             <td>
-                              <div className="d-flex gap-1">
+                              <div className="d-flex flex-wrap gap-1">
                                 <button
-                                  className="btn btn-sm btn-outline-primary"
-                                  onClick={() => viewEmployee(employee)}
+                                    className="btn btn-sm btn-outline-primary"
+                                    onClick={() => viewEmployee(employee)}
                                 >
                                   View
                                 </button>
+
                                 <button
-                                  className="btn btn-sm btn-outline-secondary"
-                                  onClick={() => openEditEmployee(employee)}
+                                    className="btn btn-sm btn-outline-secondary"
+                                    onClick={() => openEditEmployee(employee)}
                                 >
                                   Edit
                                 </button>
+
+
                                 <button
-                                  className="btn btn-sm btn-outline-danger"
-                                  onClick={() => deleteEmployee(employee)}
+                                    className="btn btn-sm btn-outline-success"
+                                    onClick={() => activateEmployeeLogin(employee)}
+                                    disabled={creatingAccount}
+                                >
+                                  Activate Login
+                                </button>
+
+
+                                <button
+                                    className="btn btn-sm btn-outline-danger"
+                                    onClick={() => deleteEmployee(employee)}
                                 >
                                   Delete
                                 </button>
@@ -1370,6 +1464,7 @@ export default function Employees() {
                       )}
                     </tbody>
                   </table>
+
                 </div>
               </div>
             </div>
@@ -1378,4 +1473,4 @@ export default function Employees() {
       )}
     </div>
   );
-}
+  }
